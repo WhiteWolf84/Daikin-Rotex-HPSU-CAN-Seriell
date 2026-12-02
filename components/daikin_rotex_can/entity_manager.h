@@ -18,8 +18,8 @@ public:
 
     void removeInvalidRequests();
 
-    void setCanbus(esphome::esp32_can::ESP32Can* pCanbus);
-    esphome::esp32_can::ESP32Can* getCanbus() const;
+    void setCanbus(esphome::canbus::Canbus* pCanbus);
+    esphome::canbus::Canbus* getCanbus() const;
 
     uint32_t size() const;
     TEntity const* get(uint32_t index) const;
@@ -29,13 +29,13 @@ public:
     const std::vector<TEntity*>& get_entities() const { return m_entities; }
     void set_delay_between_requests(uint16_t milliseconds);
 
-    CanSensor* get_sensor(std::string const& id);
-    CanSensor const* get_sensor(std::string const& id) const;
+    CanSensor* get_sensor(std::string const& id, bool log_missing = true);
+    CanSensor const* get_sensor(std::string const& id, bool log_missing = true) const;
 
-    CanTextSensor* get_text_sensor(std::string const& id);
-    CanTextSensor const* get_text_sensor(std::string const& id) const;
+    CanTextSensor* get_text_sensor(std::string const& id, bool log_missing = true);
+    CanTextSensor const* get_text_sensor(std::string const& id, bool log_missing = true) const;
 
-    CanBinarySensor const* get_binary_sensor(std::string const& id) const;
+    CanBinarySensor const* get_binary_sensor(std::string const& id, bool log_missing = true) const;
 
     CanNumber const* get_number(std::string const& id, bool log_missing = true) const;
 
@@ -45,11 +45,21 @@ public:
     bool is_allowed_by_delay_between_requests() const;
 
     bool sendNextPendingRequest();
+    // value in entity units, scaled by the entity's divider before sending
     bool sendSet(std::string const& request_name, float value);
+    // raw value as sent on the bus (e.g. a select map key), not scaled
+    bool sendSetRaw(std::string const& request_name, uint16_t raw);
     void handle(uint32_t can_id, TMessage const& responseData);
 
 private:
+    struct SetRequest {
+        std::string name;
+        float value;
+        bool raw;
+    };
+
     TEntity* getNextGetRequestToSend();
+    bool sendSet(std::string const& request_name, float value, bool raw);
 
     std::vector<TEntity*> m_entities;
     std::unordered_map<std::string, TEntity*> m_entity_by_id; // id -> entity, for O(1) lookup
@@ -58,17 +68,17 @@ private:
     // RoCon panel) cost zero entity iterations. 0x10A frames can match ANY
     // entity (panel responses), so they still scan m_entities; see handle().
     std::unordered_map<uint32_t, std::vector<TEntity*>> m_entities_by_can_id;
-    esphome::esp32_can::ESP32Can* m_pCanbus;
+    esphome::canbus::Canbus* m_pCanbus;
     uint32_t m_last_handle;
     uint16_t m_delay_between_requests;
-    std::deque<std::pair<std::string, float>> m_set_request_queue;
+    std::deque<SetRequest> m_set_request_queue;
 };
 
-inline void TEntityManager::setCanbus(esphome::esp32_can::ESP32Can* pCanbus) {
+inline void TEntityManager::setCanbus(esphome::canbus::Canbus* pCanbus) {
     m_pCanbus = pCanbus;
 }
 
-inline esphome::esp32_can::ESP32Can* TEntityManager::getCanbus() const {
+inline esphome::canbus::Canbus* TEntityManager::getCanbus() const {
     return m_pCanbus;
 }
 
@@ -85,8 +95,7 @@ inline void TEntityManager::set_delay_between_requests(uint16_t milliseconds) {
 }
 
 inline bool TEntityManager::is_allowed_by_delay_between_requests() const {
-    const uint32_t now = esphome::millis();
-    return now >= (m_last_handle + m_delay_between_requests);
+    return Utils::millis_since(m_last_handle) >= m_delay_between_requests;
 }
 
 }

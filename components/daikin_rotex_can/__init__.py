@@ -17,6 +17,7 @@ from .translations.translate import (
     check_translations_integrity,
     write_cpp_file
 )
+from .manifest import ManifestBuilder, option_values, register_manifest
 
 import subprocess
 import logging
@@ -965,12 +966,12 @@ sensor_configuration = [
         "name": "min_target_flow_temp",
         "device_class": DEVICE_CLASS_TEMPERATURE,
         "unit_of_measurement": UNIT_CELSIUS,
-        "accuracy_decimals": 0,
+        "accuracy_decimals": 1,
         "state_class": STATE_CLASS_MEASUREMENT,
         "icon": "mdi:waves-arrow-left",
         "min_value": 10,
         "max_value": 90,
-        "step": 1,
+        "step": 0.1,
         "command": "31 00 FA 01 2B 00 00",
         "data_offset": 5,
         "data_size": 2,
@@ -981,12 +982,12 @@ sensor_configuration = [
         "name": "max_target_flow_temp",
         "device_class": DEVICE_CLASS_TEMPERATURE,
         "unit_of_measurement": UNIT_CELSIUS,
-        "accuracy_decimals": 0,
+        "accuracy_decimals": 1,
         "state_class": STATE_CLASS_MEASUREMENT,
         "icon": "mdi:waves-arrow-right",
         "min_value": 20,
         "max_value": 90,
-        "step": 1,
+        "step": 0.1,
         "command": "31 00 28 00 00 00 00",
         "data_offset": 3,
         "data_size": 2,
@@ -1734,7 +1735,7 @@ sensor_configuration = [
 
 CODEOWNERS = ["@wrfz"]
 DEPENDENCIES = []
-AUTO_LOAD = ['binary_sensor', 'button', 'number', 'sensor', 'select', 'switch', 'text', 'text_sensor']
+AUTO_LOAD = ['binary_sensor', 'button', 'json', 'number', 'sensor', 'select', 'switch', 'text', 'text_sensor']
 
 CONF_CAN_ID = "canbus_id"
 CONF_UPDATE_INTERVAL = "update_interval"
@@ -1759,6 +1760,8 @@ CONF_TEMPERATURE_SPREAD_RAW = "temperature_spread_raw"
 CONF_TV_TVBH_DELTA = "tv_tvbh_delta"
 CONF_TVBH_TR_DELTA = "tvbh_tr_delta"
 CONF_VORLAUF_SOLL_TV_DELTA = "vorlauf_soll_tv_delta"
+CONF_TV_MAX = "tv_max"              # Highest Tv between two publishes of tv (needs tv)
+TV_MAX_POLL_MS = 2000               # Tv is read this often when tv_max is configured
 
 CONF_DUMP = "dump"
 CONF_DHW_RUN = "dhw_run"
@@ -1911,6 +1914,13 @@ entity_schemas.update({
         state_class=STATE_CLASS_MEASUREMENT,
         icon="mdi:thermometer-lines"
     ).extend(),
+    cv.Optional(CONF_TV_MAX): sensor.sensor_schema(
+        device_class=DEVICE_CLASS_TEMPERATURE,
+        unit_of_measurement=UNIT_CELSIUS,
+        accuracy_decimals=1,
+        state_class=STATE_CLASS_MEASUREMENT,
+        icon="mdi:thermometer-chevron-up"
+    ),
     cv.Optional(CONF_VORLAUF_SOLL_TV_DELTA): sensor.sensor_schema(
         CanSensor,
         device_class=DEVICE_CLASS_TEMPERATURE,
@@ -1937,6 +1947,49 @@ entity_schemas.update({
         cv.Optional(CONF_MODE, default="BOX"): cv.enum(number.NUMBER_MODES, upper=True)
     })
 })
+
+# Entities calculated from others: they need these entities in the yaml (checked at config time)
+ENTITY_DEPENDENCIES = {
+    CONF_TV_MAX: ["tv"],  # published together with tv
+    CONF_THERMAL_POWER: ["flow_rate", "tv", "tr"],
+    CONF_THERMAL_POWER_RAW: ["flow_rate", "tv", "tr"],
+    CONF_TEMPERATURE_SPREAD: ["tv", "tr"],
+    CONF_TEMPERATURE_SPREAD_RAW: ["tv", "tr"],
+    CONF_TV_TVBH_DELTA: ["tv", "tvbh"],
+    CONF_TVBH_TR_DELTA: ["tvbh", "tr"],
+    CONF_VORLAUF_SOLL_TV_DELTA: ["target_supply_temperature", "tv"],
+    CONF_SUPPLY_SETPOINT_REGULATED: [
+        "mode_of_operating", "status_kompressor", "max_target_flow_temp", "tv", "target_supply_temperature"
+    ],
+}
+
+# update_entities targets calculated even if not in the yaml
+ALWAYS_UPDATED = {
+    CONF_TEMPERATURE_SPREAD,  # internal spread, used for the low spread detection of the error code
+}
+
+# update_entities target -> yaml entities it publishes to
+UPDATE_TARGETS = {
+    CONF_THERMAL_POWER: [CONF_THERMAL_POWER, CONF_THERMAL_POWER_RAW],
+}
+
+
+def _validate_dependencies(entities):
+    for name, needed in ENTITY_DEPENDENCIES.items():
+        if name in entities:
+            missing = [dep for dep in needed if dep not in entities]
+            if missing:
+                raise cv.Invalid(f"{name} needs the entities: {', '.join(missing)}", path=[name])
+    return entities
+
+
+def _update_entities(sens_conf, entities):
+    """update_entities of an entity, without targets that are neither configured nor always updated."""
+    return [
+        target for target in sens_conf.get("update_entities", [])
+        if target in ALWAYS_UPDATED or any(name in entities for name in UPDATE_TARGETS.get(target, [target]))
+    ]
+
 
 CONFIG_SCHEMA = cv.Schema(
     {
@@ -1974,8 +2027,9 @@ CONFIG_SCHEMA = cv.Schema(
             icon=ICON_SUN_SNOWFLAKE_VARIANT
         ).extend(),
 
-        cv.Required(CONF_ENTITIES): cv.Schema(
-            entity_schemas
+        cv.Required(CONF_ENTITIES): cv.All(
+            cv.Schema(entity_schemas),
+            _validate_dependencies,
         ),
     }
 ).extend(cv.COMPONENT_SCHEMA)
@@ -2009,26 +2063,34 @@ async def to_code(config):
     # Write cpp translation file
     write_cpp_file(os.path.dirname(__file__))
 
+    manifest = ManifestBuilder()
+    manifest.language = config.get(CONF_LANGUAGE)
+    manifest.git = git_hash or None
+
     ########## Texts ##########
 
     if text_conf := config.get(CONF_LOG_FILTER_TEXT):
         await text.new_text(text_conf)
+        manifest.add(CONF_LOG_FILTER_TEXT, "text", text_conf)
 
     if text_conf := config.get(CONF_CUSTOM_REQUEST_TEXT):
         t = await text.new_text(text_conf)
         await cg.register_parented(t, var)
+        manifest.add(CONF_CUSTOM_REQUEST_TEXT, "text", text_conf)
 
     ########## Text Sensors ##########
 
     if text_conf := config.get(CONF_PROJECT_GIT_HASH):
         t = await text_sensor.new_text_sensor(text_conf)
         cg.add(var.set_project_git_hash(t, git_hash))
+        manifest.add(CONF_PROJECT_GIT_HASH, "text_sensor", text_conf)
 
     ########## Buttons ##########
 
     if button_conf := config.get(CONF_DUMP):
         but = await button.new_button(button_conf)
         await cg.register_parented(but, var)
+        manifest.add(CONF_DUMP, "button", button_conf)
 
     if entities := config.get(CONF_ENTITIES):
         for sens_conf in sensor_configuration:
@@ -2093,6 +2155,26 @@ async def to_code(config):
 
                 if "invalid_value" in sens_conf:
                     cg.add(entity.set_invalid_value(sens_conf.get("invalid_value")))
+                # Manifest: the domain the entity was created as, its options as raw value,
+                # translation key and text (texts depend on language and user)
+                domain = sens_conf.get("type")
+                if domain in ("switch", "number"):
+                    domain = yaml_sensor_conf.get("type", domain)
+                if sens_conf.get("type") == "switch" and domain == "select":
+                    values = option_values({0x00: delayed_translate("off"), 0x01: delayed_translate("on")})
+                elif domain == "select" and "options" in yaml_sensor_conf:
+                    values = option_values(yaml_sensor_conf.get("options"))
+                else:
+                    values = option_values(sens_conf.get("map", {}))
+                is_number = domain == "number"
+                manifest.add(
+                    sens_conf.get("name"), domain, yaml_sensor_conf,
+                    unit=sens_conf.get("unit_of_measurement"),
+                    values=values,
+                    min_value=sens_conf.get("min_value") if is_number else None,
+                    max_value=sens_conf.get("max_value") if is_number else None,
+                    step=sens_conf.get("step") if is_number else None,
+                )
 
                 update_interval = yaml_sensor_conf.get(CONF_UPDATE_INTERVAL, None)
                 if update_interval is None:
@@ -2103,6 +2185,13 @@ async def to_code(config):
                     update_interval = int(update_interval.total_milliseconds)
                 else:
                     update_interval = int(update_interval)
+
+                # tv_max: read tv often, publish tv and tv_max together at the configured interval
+                if sens_conf.get("name") == "tv" and (tv_max_conf := entities.get(CONF_TV_MAX)):
+                    tv_max_sens = await sensor.new_sensor(tv_max_conf)
+                    cg.add(entity.set_max_sensor(tv_max_sens, update_interval))
+                    manifest.add(CONF_TV_MAX, "sensor", tv_max_conf, unit=UNIT_CELSIUS)
+                    update_interval = min(update_interval, TV_MAX_POLL_MS)
 
                 async def handle_lambda():
                     lamb = str(sens_conf.get("handle_lambda")) if "handle_lambda" in sens_conf else "return 0;"
@@ -2139,7 +2228,7 @@ async def to_code(config):
                         sens_conf.get("data_size", 1),
                         divider,
                         sens_conf.get("signed", False),
-                        sens_conf.get("update_entities", []),
+                        _update_entities(sens_conf, entities),
                         update_interval,
                         await handle_lambda(),
                         await update_lambda(),
@@ -2183,11 +2272,18 @@ async def to_code(config):
             cg.add(sens.set_id(CONF_VORLAUF_SOLL_TV_DELTA))
             cg.add(var.set_vorlauf_soll_tv_delta(sens))
 
+        for key in (CONF_THERMAL_POWER, CONF_THERMAL_POWER_RAW, CONF_TEMPERATURE_SPREAD,
+                    CONF_TEMPERATURE_SPREAD_RAW, CONF_TV_TVBH_DELTA, CONF_TVBH_TR_DELTA,
+                    CONF_VORLAUF_SOLL_TV_DELTA):
+            if yaml_sensor_conf := entities.get(key):
+                manifest.add(key, "sensor", yaml_sensor_conf)
+
         ########## Buttons ##########
 
         if button_conf := entities.get(CONF_DHW_RUN):
             but = await button.new_button(button_conf)
             await cg.register_parented(but, var)
+            manifest.add(CONF_DHW_RUN, "button", button_conf)
 
         ########## Numbers ##########
         if number_conf := entities.get(CONF_SUPPLY_SETPOINT_REGULATED):
@@ -2200,3 +2296,7 @@ async def to_code(config):
             cg.add(var.set_supply_setpoint_regulated(num))
 
             await cg.register_parented(num, var)
+            manifest.add(CONF_SUPPLY_SETPOINT_REGULATED, "number", number_conf,
+                         unit=UNIT_CELSIUS, min_value=20.0, max_value=90.0, step=0.1)
+
+    register_manifest(var, manifest)

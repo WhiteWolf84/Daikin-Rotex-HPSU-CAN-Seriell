@@ -1,9 +1,11 @@
 #include "esphome/components/daikin_rotex_can/daikin_rotex_can.h"
+#include "esphome/components/daikin_rotex_can/manifest_action.h"
 #include "esphome/components/daikin_rotex_can/translations.h"
 #include "esphome/components/daikin_rotex_can/sensors.h"
 #include "esphome/components/daikin_rotex_can/entity.h"
 #include <iostream>
 #include <sstream>
+#include <cinttypes>
 #include <cstdint>
 #include <cinttypes>
 #include <cmath>
@@ -65,7 +67,7 @@ bool DaikinRotexCanComponent::ErrorDetection::handle_error_detection(bool is_err
             m_error_timestamp = esphome::millis();
         }
 
-        if (m_error_timestamp != 0 && esphome::millis() > (m_error_timestamp + m_detection_time_ms)) {
+        if (m_error_timestamp != 0 && Utils::millis_since(m_error_timestamp) > m_detection_time_ms) {
             return true;
         }
     } else {
@@ -107,6 +109,16 @@ DaikinRotexCanComponent::DaikinRotexCanComponent()
 void DaikinRotexCanComponent::setup() {
     ESP_LOGI(TAG, "setup");
 
+#ifdef USE_DAIKIN_ROTEX_CAN_MANIFEST
+    // Registered here, after the generated code has set up the YAML actions
+    // (initialize_user_services() replaces the list, register_user_service() appends).
+    if (!m_manifest_pages.empty() && api::global_api_server != nullptr) {
+        api::global_api_server->register_user_service(new ManifestAction(m_manifest_action_name, m_manifest_pages));
+        ESP_LOGI(TAG, "manifest action '%s' registered (%u page(s))",
+            m_manifest_action_name, static_cast<unsigned>(m_manifest_pages.size()));
+    }
+#endif
+
     for (auto const& pEntity : m_entity_manager.get_entities()) {
         ESP_LOGI("setup", "name: %s, id: %s, can_id: %s, command: %s",
             pEntity->getName().c_str(), pEntity->get_id().c_str(),
@@ -145,19 +157,20 @@ void DaikinRotexCanComponent::setup() {
 void DaikinRotexCanComponent::resolve_entity_cache() {
     // Resolve the hot-path entities exactly once. After removeInvalidRequests()
     // the entity set is fixed, so these pointers stay valid. A nullptr simply
-    // means the entity is not configured; every call site already null-checks.
-    m_cache.tv                        = m_entity_manager.get_sensor("tv");
-    m_cache.tr                        = m_entity_manager.get_sensor("tr");
-    m_cache.tvbh                      = m_entity_manager.get_sensor("tvbh");
-    m_cache.flow_rate                 = m_entity_manager.get_sensor(FLOW_RATE);
-    m_cache.dhw_mixer_position        = m_entity_manager.get_sensor("dhw_mixer_position");
-    m_cache.bypass_valve              = m_entity_manager.get_sensor("bypass_valve");
-    m_cache.temperature_outside       = m_entity_manager.get_sensor("temperature_outside");
-    m_cache.tdhw1                     = m_entity_manager.get_sensor("tdhw1");
-    m_cache.target_supply_temperature = m_entity_manager.get_sensor("target_supply_temperature");
-    m_cache.error_code                = m_entity_manager.get_text_sensor("error_code");
-    m_cache.betriebs_art              = m_entity_manager.get_text_sensor(BETRIEBS_ART);
-    m_cache.state_compressor          = m_entity_manager.get_binary_sensor(STATE_COMPRESSOR);
+    // means the entity is not configured (all of them are optional, so a missing
+    // one is not logged); every call site already null-checks.
+    m_cache.tv                        = m_entity_manager.get_sensor("tv", false);
+    m_cache.tr                        = m_entity_manager.get_sensor("tr", false);
+    m_cache.tvbh                      = m_entity_manager.get_sensor("tvbh", false);
+    m_cache.flow_rate                 = m_entity_manager.get_sensor(FLOW_RATE, false);
+    m_cache.dhw_mixer_position        = m_entity_manager.get_sensor("dhw_mixer_position", false);
+    m_cache.bypass_valve              = m_entity_manager.get_sensor("bypass_valve", false);
+    m_cache.temperature_outside       = m_entity_manager.get_sensor("temperature_outside", false);
+    m_cache.tdhw1                     = m_entity_manager.get_sensor("tdhw1", false);
+    m_cache.target_supply_temperature = m_entity_manager.get_sensor("target_supply_temperature", false);
+    m_cache.error_code                = m_entity_manager.get_text_sensor("error_code", false);
+    m_cache.betriebs_art              = m_entity_manager.get_text_sensor(BETRIEBS_ART, false);
+    m_cache.state_compressor          = m_entity_manager.get_binary_sensor(STATE_COMPRESSOR, false);
     m_cache.max_target_flow_temp      = m_entity_manager.get_number(MAX_TARGET_FLOW_TEMP, false);
 }
 
@@ -186,14 +199,9 @@ void DaikinRotexCanComponent::on_post_handle(TEntity* pEntity, TEntity::TVariant
             on_betriebsmodus(current, previous);
         });
     } else if (id == TEMPERATURE_ANTIFREEZE) {
-        CanSelect* p_optimized_defrosting = m_entity_manager.get_select(OPTIMIZED_DEFROSTING);
         CanSelect* p_temperature_antifreeze = m_entity_manager.get_select(TEMPERATURE_ANTIFREEZE);
-        if (p_optimized_defrosting != nullptr && p_temperature_antifreeze != nullptr) {
-            if (p_temperature_antifreeze->current_option().str() != Translation::T_OFF && m_optimized_defrosting.value() != 0x0) {
-                p_optimized_defrosting->publish_select_key(0x0);
-                m_optimized_defrosting.save(0x0);
-                Utils::log(TAG, "set %s: %d", OPTIMIZED_DEFROSTING.c_str(), m_optimized_defrosting.value());
-            }
+        if (p_temperature_antifreeze != nullptr && p_temperature_antifreeze->current_option().str() != Translation::T_OFF) {
+            disable_optimized_defrosting();
         }
     } else if (id == STATE_COMPRESSOR && current != previous) {
         m_spread_error_detection.reset_good_case();
@@ -290,20 +298,36 @@ void DaikinRotexCanComponent::update_temperature_spread() {
     }
 }
 
-bool DaikinRotexCanComponent::on_custom_select(std::string const& id, uint8_t value) {
+void DaikinRotexCanComponent::disable_optimized_defrosting() {
+    CanSelect* p_optimized_defrosting = m_entity_manager.get_select(OPTIMIZED_DEFROSTING);
+    if (p_optimized_defrosting != nullptr && m_optimized_defrosting.value() != 0x0) {
+        p_optimized_defrosting->publish_select_key(0x0);
+        m_optimized_defrosting.save(0x0);
+        Utils::log(TAG, "set %s: %d", OPTIMIZED_DEFROSTING.c_str(), m_optimized_defrosting.value());
+    }
+}
+
+bool DaikinRotexCanComponent::on_custom_select(std::string const& id, uint16_t value) {
     if (id == OPTIMIZED_DEFROSTING) {
         Utils::log(TAG, "%s: %d", OPTIMIZED_DEFROSTING.c_str(), value);
         CanSelect* p_temperature_antifreeze = m_entity_manager.get_select(TEMPERATURE_ANTIFREEZE);
 
         if (p_temperature_antifreeze != nullptr) {
             if (value != 0) {
-                m_entity_manager.sendSet(p_temperature_antifreeze->get_name(), p_temperature_antifreeze->getKey(Translation::T_OFF));
+                // map key is the raw bus value (already scaled): send it unscaled
+                m_entity_manager.sendSetRaw(Utils::entity_name(*p_temperature_antifreeze), p_temperature_antifreeze->getKey(Translation::T_OFF));
             }
         } else {
             ESP_LOGE(TAG, "on_custom_select(%s, %d) => temperature_antifreeze select is missing!", id.c_str(), value);
         }
         m_optimized_defrosting.save(value);
         return true;
+    } else if (id == TEMPERATURE_ANTIFREEZE) {
+        CanSelect* p_temperature_antifreeze = m_entity_manager.get_select(TEMPERATURE_ANTIFREEZE);
+        if (p_temperature_antifreeze != nullptr && value != p_temperature_antifreeze->getKey(Translation::T_OFF)) {
+            disable_optimized_defrosting();
+        }
+        return false; // let CanSelect::control() write the value
     }
     return false;
 }
@@ -344,7 +368,8 @@ void DaikinRotexCanComponent::on_betriebsart(TEntity::TVariant const& current, T
 
                 const uint16_t ui_new_mode = p_betriebs_modus->getKey(new_mode);
                 if (ui_new_mode != 0x0) {
-                    m_entity_manager.sendSet(p_betriebs_modus->get_name(), ui_new_mode);
+                    // map key is the raw bus value: send it unscaled
+                    m_entity_manager.sendSetRaw(Utils::entity_name(*p_betriebs_modus), ui_new_mode);
                 }
             }
         } else {
@@ -407,7 +432,7 @@ void DaikinRotexCanComponent::custom_request(std::string const& value) {
         Utils::log(TAG, "custom_request() can_id<%s> data<%s> str<%s>",
             Utils::to_hex(can_id).c_str(), Utils::to_hex(message).c_str(), value.c_str());
 
-        esphome::esp32_can::ESP32Can* pCanbus = m_entity_manager.getCanbus();
+        esphome::canbus::Canbus* pCanbus = m_entity_manager.getCanbus();
         pCanbus->send_data(can_id, use_extended_id, { message.begin(), message.end() });
     } else {
         ESP_LOGW(TAG, "custom_request() invalid message: %s", value.c_str());
@@ -459,15 +484,15 @@ void DaikinRotexCanComponent::dump() {
         TEntity const* pEntity = m_entity_manager.get(index);
         if (pEntity != nullptr) {
             if (CanSensor const* pSensor = entity_cast<CanSensor const>(pEntity)) {
-                ESP_LOGI(TAG, "%s: %f", pSensor->get_name().c_str(), pSensor->get_state());
+                ESP_LOGI(TAG, "%s: %f", Utils::entity_name(*pSensor).c_str(), pSensor->get_state());
             } else if (CanBinarySensor const* pBinarySensor = entity_cast<CanBinarySensor const>(pEntity)) {
-                ESP_LOGI(TAG, "%s: %d", pBinarySensor->get_name().c_str(), pBinarySensor->state);
+                ESP_LOGI(TAG, "%s: %d", Utils::entity_name(*pBinarySensor).c_str(), pBinarySensor->state);
             } else if (CanNumber const* pNumber = entity_cast<CanNumber const>(pEntity)) {
-                ESP_LOGI(TAG, "%s: %f", pNumber->get_name().c_str(), pNumber->state);
+                ESP_LOGI(TAG, "%s: %f", Utils::entity_name(*pNumber).c_str(), pNumber->state);
             } else if (CanTextSensor const* pTextSensor = entity_cast<CanTextSensor const>(pEntity)) {
-                ESP_LOGI(TAG, "%s: %s", pTextSensor->get_name().c_str(), pTextSensor->get_state().c_str());
+                ESP_LOGI(TAG, "%s: %s", Utils::entity_name(*pTextSensor).c_str(), pTextSensor->get_state().c_str());
             } else if (CanSelect const* pSelect = entity_cast<CanSelect const>(pEntity)) {
-                ESP_LOGI(TAG, "%s: %s", pSelect->get_name().c_str(), pSelect->current_option().c_str());
+                ESP_LOGI(TAG, "%s: %s", Utils::entity_name(*pSelect).c_str(), pSelect->current_option().c_str());
             }
         } else {
             ESP_LOGE(TAG, "Entity with index<%d> not found!", index);
@@ -498,6 +523,11 @@ void DaikinRotexCanComponent::loop() {
 }
 
 void DaikinRotexCanComponent::update_supply_setpoint_regulated() {
+    // runs in every loop: without the entity there is nothing to regulate
+    if (m_supply_setpoint_regulated == nullptr) {
+        return;
+    }
+
     CanTextSensor const* p_betriebs_art = m_cache.betriebs_art;
     CanBinarySensor const* state_compressor = m_cache.state_compressor;
     CanNumber const* pMaxTVorlauf = m_cache.max_target_flow_temp;
@@ -527,7 +557,7 @@ void DaikinRotexCanComponent::update_supply_setpoint_regulated() {
         return;
     }
 
-    if (m_last_supply_setpoint_regulated_ts == 0u || esphome::millis() > (m_last_supply_setpoint_regulated_ts + 30 * 1000)) {
+    if (m_last_supply_setpoint_regulated_ts == 0u || Utils::millis_since(m_last_supply_setpoint_regulated_ts) > 30 * 1000) {
         if (max_t_vorlauf != vorlauf_soll_reguliert) {
             float vorlauf_soll_request = vorlauf_soll;
             if (tv > vorlauf_soll && (tv - vorlauf_soll) > 2.5) {
@@ -543,7 +573,7 @@ void DaikinRotexCanComponent::update_supply_setpoint_regulated() {
                 Utils::log(TAG, "request vorlauf_soll_request: %f, tv: %f, max_t_vorlauf: %f, vorlauf_soll_reguliert: %f",
                     vorlauf_soll_request, tv, max_t_vorlauf, vorlauf_soll_reguliert);
 
-                m_entity_manager.sendSet(pMaxTVorlauf->get_name(), vorlauf_soll_request);
+                m_entity_manager.sendSet(Utils::entity_name(*pMaxTVorlauf), vorlauf_soll_request);
             }
         }
         m_last_supply_setpoint_regulated_ts = esphome::millis();
@@ -568,13 +598,11 @@ void DaikinRotexCanComponent::handle(uint32_t can_id, std::vector<uint8_t> const
         }
     }
 
-    // A CAN frame carries 0..8 payload bytes (DLC). Never read past the end of
-    // `data`: clamp to the smaller of the frame length and the fixed buffer, and
-    // zero-fill the rest. Copying message.size() unconditionally would over-read
-    // `data` for any frame shorter than 7 bytes (out-of-bounds / UB).
-    TMessage message{};
-    const size_t count = std::min(data.size(), message.size());
-    std::copy_n(data.begin(), count, message.begin());
+    TMessage message;
+    if (data.size() < message.size()) {
+        return; // HPSU frames have 7 bytes; shorter ones (other devices, RTR) cannot match an entity
+    }
+    std::copy_n(data.begin(), message.size(), message.begin());
     m_entity_manager.handle(can_id, message);
 }
 

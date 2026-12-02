@@ -3,7 +3,7 @@
 #include "esphome/components/daikin_rotex_can/accessor.h"
 #include "esphome/components/daikin_rotex_can/types.h"
 #include "esphome/components/daikin_rotex_can/utils.h"
-#include "esphome/components/esp32_can/esp32_can.h"
+#include "esphome/components/canbus/canbus.h"
 #include "esphome/core/entity_base.h"
 #include "esphome/core/hal.h"
 #include <functional>
@@ -123,7 +123,7 @@ public:
     void set_id(std::string const& id) { m_config.id = id; }
 
     std::string getName() const {
-        return m_config.pEntity != nullptr ? m_config.pEntity->get_name().str() : "<INVALID>";
+        return m_config.pEntity != nullptr ? Utils::entity_name(*m_config.pEntity) : "<INVALID>";
     }
 
     bool isGetSupported() const {
@@ -139,10 +139,10 @@ public:
     }
 
     bool isChangedInLastMilliseconds(uint32_t milliseconds) const {
-        return esphome::millis() > (getLastValueChange() + milliseconds);
+        return Utils::millis_since(getLastValueChange()) > milliseconds;
     }
 
-    void set_canbus(esphome::esp32_can::ESP32Can* pCanbus) {
+    void set_canbus(esphome::canbus::Canbus* pCanbus) {
         m_pCanbus = pCanbus;
     }
 
@@ -180,8 +180,8 @@ public:
     bool isMatch(uint32_t can_id, TMessage const& responseData) const;
     bool handle(uint32_t can_id, TMessage const& responseData);
 
-    bool sendGet(esphome::esp32_can::ESP32Can* pCanBus);
-    bool sendSet(esphome::esp32_can::ESP32Can* pCanBus, float value);
+    bool sendGet(esphome::canbus::Canbus* pCanBus);
+    bool sendSet(esphome::canbus::Canbus* pCanBus, float value);
 
     bool isGetNeeded() const;
     uint32_t getOverdueTime() const;
@@ -205,7 +205,7 @@ protected:
 
 protected:
     TEntityArguments m_config;
-    esphome::esp32_can::ESP32Can* m_pCanbus;
+    esphome::canbus::Canbus* m_pCanbus;
 
 private:
     IAccessor const* m_pAccessor;
@@ -224,7 +224,7 @@ inline bool TEntity::isGetNeeded() const {
     }
 
     const uint32_t update_interval = get_update_interval();
-    return getLastUpdate() == 0 || (esphome::millis() > (getLastUpdate() + update_interval));
+    return getLastUpdate() == 0 || Utils::millis_since(getLastUpdate()) > update_interval;
 }
 
 inline uint32_t TEntity::getOverdueTime() const {
@@ -233,13 +233,8 @@ inline uint32_t TEntity::getOverdueTime() const {
     }
 
     const uint32_t update_interval = get_update_interval();
-    const uint32_t due_time = getLastUpdate() + update_interval;
-    const uint32_t now = esphome::millis();
-
-    if (now > due_time) {
-        return now - due_time;
-    }
-    return 0u;
+    const uint32_t elapsed = Utils::millis_since(getLastUpdate());
+    return elapsed > update_interval ? elapsed - update_interval : 0u;
 }
 
 inline bool TEntity::is_command_configured() const {

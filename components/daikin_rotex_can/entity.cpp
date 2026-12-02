@@ -1,5 +1,6 @@
 #include "esphome/components/daikin_rotex_can/entity.h"
-#include "esphome/components/esp32_can/esp32_can.h"
+#include "esphome/components/daikin_rotex_can/sensors.h"
+#include "esphome/components/canbus/canbus.h"
 #include "esphome/core/log.h"
 #include <cmath>
 
@@ -105,7 +106,9 @@ bool TEntity::handle(uint32_t can_id, TMessage const& responseData) {
             const bool changed = current != previous;
             if (changed) {
                 m_last_value_change_timestamp = esphome::millis();
-                m_post_handle_lambda(this, current, previous);
+                if (m_post_handle_lambda) {
+                    m_post_handle_lambda(this, current, previous);
+                }
             }
 
             // The value-to-string conversion and to_hex() calls below allocate
@@ -138,7 +141,7 @@ bool TEntity::handle(uint32_t can_id, TMessage const& responseData) {
     return false;
 }
 
-bool TEntity::sendGet(esphome::esp32_can::ESP32Can* pCanBus) {
+bool TEntity::sendGet(esphome::canbus::Canbus* pCanBus) {
     if (pCanBus == nullptr) {
         ESP_LOGE(TAG, "sendGet() => pCanbus is null!");
         return false;
@@ -146,6 +149,11 @@ bool TEntity::sendGet(esphome::esp32_can::ESP32Can* pCanBus) {
 
     const uint32_t can_id = 0x680;
     const bool use_extended_id = false;
+
+    // same 3 s as isGetInProgress(): after that the request counts as lost
+    if (m_last_get_timestamp > m_last_handle_timestamp && Utils::millis_since(m_last_get_timestamp) >= 3 * 1000) {
+        ESP_LOGW(TAG, "sendGet() => no response to the previous request: %s", m_config.id.c_str());
+    }
 
     pCanBus->send_data(can_id, use_extended_id, { m_config.command.begin(), m_config.command.end() });
 
@@ -158,7 +166,7 @@ bool TEntity::sendGet(esphome::esp32_can::ESP32Can* pCanBus) {
     return true;
 }
 
-bool TEntity::sendSet(esphome::esp32_can::ESP32Can* pCanBus, float value) {
+bool TEntity::sendSet(esphome::canbus::Canbus* pCanBus, float value) {
     if (pCanBus == nullptr) {
         ESP_LOGE(TAG, "sendSet() => pCanbus is null!");
         return false;
@@ -170,10 +178,13 @@ bool TEntity::sendSet(esphome::esp32_can::ESP32Can* pCanBus, float value) {
     TMessage command = TMessage(m_config.command);
     command[0] = 0x30;
     command[1] = 0x00;
+    // value is already scaled by the divider (e.g. 27.3 * 10 = 272.99998): round instead of truncating;
+    // negative values of signed entities become their two's complement
+    const uint16_t raw = static_cast<uint16_t>(static_cast<int32_t>(std::lround(value)));
     if (m_config.set_lambda_set) {
-        m_config.set_lambda(command, value);
+        m_config.set_lambda(command, raw);
     } else {
-        Utils::setBytes(command, static_cast<int>(std::lround(value)), m_config.data_offset, m_config.data_size);
+        Utils::setBytes(command, raw, m_config.data_offset, m_config.data_size);
     }
 
     pCanBus->send_data(can_id, use_extended_id, { command.begin(), command.end() });
@@ -188,9 +199,6 @@ bool TEntity::sendSet(esphome::esp32_can::ESP32Can* pCanBus, float value) {
 }
 
 void TEntity::update(uint32_t millis) {
-    if (isGetInProgress() && millis > (m_last_get_timestamp + 5 * 1000)) {
-        ESP_LOGE(TAG, "update() sendGet timeout! id: %s", m_config.id.c_str());
-    }
 }
 
 }

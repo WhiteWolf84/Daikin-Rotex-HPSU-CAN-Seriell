@@ -1,73 +1,120 @@
 #include <gtest/gtest.h>
 #include "esphome/components/daikin_rotex_can/scheduler.h"
+#include "mock_esphome.h"
 
 using namespace esphome::daikin_rotex_can;
 
-TEST(SchedulerTest, CallLaterReturnsValidHandle) {
-    auto& scheduler = Scheduler::getInstance();
+// The scheduler is a singleton: every test starts at a fixed time and TearDown runs what is left.
+// Calls only capture members of the fixture, which still exist in TearDown (a local of the test
+// body would be gone by then).
+class SchedulerTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        esphome::mock::set_millis(1000);
+    }
+    void TearDown() override {
+        esphome::mock::set_millis(1000000);  // far past every timeout: run the rest
+        Scheduler::getInstance().update();
+        esphome::mock::set_millis(std::nullopt);
+    }
 
-    bool called = false;
-    auto handle = scheduler.call_later([&called]() {
-        called = true;
-    }, 100);
+    CallHandle later(uint32_t timeout = 0u) {
+        return Scheduler::getInstance().call_later([this]() { ++calls; }, timeout);
+    }
+
+    int calls = 0;
+    CallHandle other;
+};
+
+TEST_F(SchedulerTest, CallLaterReturnsValidHandle) {
+    auto handle = later(100);
 
     EXPECT_TRUE(handle.is_valid());
-    EXPECT_FALSE(called);
+    EXPECT_EQ(0, calls);
 }
 
-TEST(SchedulerTest, CancelCallWorks) {
-    auto& scheduler = Scheduler::getInstance();
-
-    bool called = false;
-    auto handle = scheduler.call_later([&called]() {
-        called = true;
-    }, 100);
+TEST_F(SchedulerTest, CancelCallWorks) {
+    auto handle = later(100);
 
     EXPECT_TRUE(handle.cancel());
     EXPECT_FALSE(handle.is_valid());
-    EXPECT_FALSE(called);
+    Scheduler::getInstance().update();
+    EXPECT_EQ(0, calls);
 }
 
-TEST(SchedulerTest, AccelerateCallWorks) {
-    auto& scheduler = Scheduler::getInstance();
-
-    bool called = false;
-    auto handle = scheduler.call_later([&called]() {
-        called = true;
-    }, 100);
+TEST_F(SchedulerTest, AccelerateCallWorks) {
+    auto handle = later(100);
 
     EXPECT_TRUE(handle.accelerate());
 
-    scheduler.update();
-    EXPECT_TRUE(called);
+    Scheduler::getInstance().update();
+    EXPECT_EQ(1, calls);
 }
 
-TEST(SchedulerTest, CancelOwnHandleInsideCallbackIsSafe) {
-    // Regression: a callback cancelling its own handle while update() held an
-    // iterator to that element caused a double-erase (UB).
-    auto& scheduler = Scheduler::getInstance();
+TEST_F(SchedulerTest, CallRunsWhenDue) {
+    later(100);
 
-    bool called = false;
-    CallHandle handle;
-    handle = scheduler.call_later([&]() {
-        called = true;
-        handle.cancel();  // detached already -> must be a harmless no-op
-    }, 0);
+    esphome::mock::set_millis(1099);
+    Scheduler::getInstance().update();
+    EXPECT_EQ(0, calls);
 
-    scheduler.update();
-    EXPECT_TRUE(called);
-    EXPECT_FALSE(handle.is_valid());
+    esphome::mock::set_millis(1100);
+    Scheduler::getInstance().update();
+    EXPECT_EQ(1, calls);
 }
 
-TEST(SchedulerTest, ScheduleNewCallInsideCallbackIsSafe) {
+TEST_F(SchedulerTest, CallMayCancelAnotherDueCall) {
     auto& scheduler = Scheduler::getInstance();
 
-    bool nested_called = false;
-    scheduler.call_later([&]() {
-        scheduler.call_later([&]() { nested_called = true; }, 0);
-    }, 0);
+    scheduler.call_later([this]() {
+        ++calls;
+        other.cancel();
+    });
+    other = later();
 
-    scheduler.update();  // runs the outer call; the nested one may run in this or the next pass
     scheduler.update();
-    EXPECT_TRUE(nested_called);
+    // both were due: the second is run as well (it was taken out before the first ran)
+    EXPECT_EQ(2, calls);
+    EXPECT_FALSE(other.is_valid());
+}
+
+TEST_F(SchedulerTest, CallMayCancelAPendingCall) {
+    auto& scheduler = Scheduler::getInstance();
+
+    other = later(100);
+    scheduler.call_later([this]() {
+        other.cancel();
+    });
+
+    scheduler.update();
+    esphome::mock::set_millis(1100);
+    scheduler.update();
+    EXPECT_EQ(0, calls);
+}
+
+TEST_F(SchedulerTest, CallMayCancelItself) {
+    auto& scheduler = Scheduler::getInstance();
+
+    other = scheduler.call_later([this]() {
+        ++calls;
+        EXPECT_FALSE(other.cancel());  // already taken out: nothing to cancel
+    });
+
+    scheduler.update();
+    scheduler.update();
+    EXPECT_EQ(1, calls);
+}
+
+TEST_F(SchedulerTest, CallMayAddACall) {
+    auto& scheduler = Scheduler::getInstance();
+
+    scheduler.call_later([this]() {
+        ++calls;
+        later();
+    });
+
+    scheduler.update();
+    EXPECT_EQ(1, calls);  // the added call runs with the next update
+    scheduler.update();
+    EXPECT_EQ(2, calls);
 }

@@ -1,5 +1,6 @@
 #include "esphome/components/daikin_rotex_can/sensors.h"
 #include "esphome/components/daikin_rotex_can/entity.h"
+#include <algorithm>
 #include <cmath>
 
 namespace esphome {
@@ -39,6 +40,21 @@ bool CanSensor::handleValue(uint16_t value, TEntity::TVariant& current, TVariant
     const float float_value = std::get<float>(current);
 
     if (m_range.contains(float_value)) {
+        if (m_max_sensor != nullptr) {
+            // Window maximum over every value read since the previous publish
+            m_window_max = std::isnan(m_window_max) ? float_value : std::max(m_window_max, float_value);
+            const uint32_t now = esphome::millis();
+            if (m_published && (now - m_last_publish) < m_publish_interval) {
+                // Not published yet: no change towards entities that depend on this sensor
+                current = previous;
+                return true;
+            }
+            m_published = true;
+            m_last_publish = now;
+            // Both from the same reads at the same moment: max >= value
+            m_max_sensor->publish_state(m_window_max);
+            m_window_max = std::numeric_limits<float>::quiet_NaN();
+        }
         publish_state(float_value);
         return true;
     }
@@ -114,7 +130,7 @@ void CanSensor::publish(float state) {
 bool CanTextSensor::handleValue(uint16_t value, TEntity::TVariant& current, TVariant& previous) {
     previous = state;
     auto it = m_map.findByKey(value);
-    current = m_recalculate_state(m_config.pEntity, it != m_map.end() ? it->second : Utils::format("INVALID<%u>", value));
+    current = m_recalculate_state(m_config.pEntity, it != m_map.end() ? it->second : Utils::format("INVALID<0x%04X>", static_cast<unsigned>(value)));
     publish_state(std::get<std::string>(current));
     return true;
 }
@@ -133,7 +149,8 @@ bool CanBinarySensor::handleValue(uint16_t value, TEntity::TVariant& current, TV
 void CanNumber::control(float value) {
     Utils::log(CAN_NUMBER_TAG, "control(%f), state: %f", value, this->state);
 
-    if (std::fabs(value - this->state) >= 0.001f) {
+    // NaN: not read yet, any value is a change
+    if (std::isnan(this->state) || std::fabs(value - this->state) >= 0.001f) {
         this->publish_state(value);
         sendSet(m_pCanbus, value * get_config().divider);
     }
@@ -182,7 +199,7 @@ void CanSelect::publish_select_key(uint16_t key) {
 
 bool CanSelect::handleValue(uint16_t value, TEntity::TVariant& current, TVariant& previous) {
     previous = current_option();
-    current = findNextByKey(value, Utils::format("INVALID<%u>", value));
+    current = findNextByKey(value, Utils::format("INVALID<0x%04X>", static_cast<unsigned>(value)));
     publish_state(std::get<std::string>(current));
     return true;
 }
