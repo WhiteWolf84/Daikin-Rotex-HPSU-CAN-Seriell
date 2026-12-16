@@ -22,8 +22,9 @@ class HpsuSim : public canbus::Canbus {
   // The RoCon control panel writes a value: the frame from 0x10A reaches the ESP as well.
   void rocon_set(std::string const &key_hex, std::string const &data_hex);
 
-  // Any device puts a frame on the bus as given (any length, e.g. a short frame).
-  void send_frame(uint32_t can_id, std::string const &data_hex);
+  // Any device puts a frame on the bus as given (any length, e.g. a short frame),
+  // with a standard (11 bit) or an extended (29 bit) id.
+  void send_frame(uint32_t can_id, std::string const &data_hex, bool extended);
 
   canbus::CanStatus get_status() override { return {}; }
 
@@ -48,7 +49,7 @@ class HpsuSim : public canbus::Canbus {
 
   // Applies a set frame; returns false when the register is unknown or the value is dropped.
   bool apply_set(uint8_t const *frame, char const *source);
-  void enqueue(uint32_t can_id, std::vector<uint8_t> const &data);
+  void enqueue(uint32_t can_id, std::vector<uint8_t> const &data, bool extended = false);
 
   std::map<std::vector<uint8_t>, Register> registers_;
   std::deque<canbus::CanFrame> rx_queue_;

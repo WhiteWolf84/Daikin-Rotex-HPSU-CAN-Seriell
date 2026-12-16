@@ -14,7 +14,11 @@ external_components:
       path: components
 
 logger:
-  level: INFO
+  # DEBUG: the component's own log (Utils::log, e.g. "handle |...") is compiled in only from DEBUG,
+  # tests check it. canbus logs every frame at DEBUG and nothing checks it.
+  level: DEBUG
+  logs:
+    canbus: INFO
 
 api:
   port: 16053
@@ -34,13 +38,14 @@ api:
         data: string
       then:
         - lambda: id(can_bus).rocon_set(key, data);
-    # Any device sends a frame as given (any length)
+    # Any device sends a frame as given (any length, standard or extended id)
     - action: send_frame
       variables:
         can_id: int
         data: string
+        extended: bool
       then:
-        - lambda: id(can_bus).send_frame(can_id, data);
+        - lambda: id(can_bus).send_frame(can_id, data, extended);
 
 canbus:
   - platform: hpsu_sim

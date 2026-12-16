@@ -28,11 +28,12 @@ The pytest tests start the program, talk to it through the native API like Home 
 (select an option, wait for states) and check the frames on the bus. Three API actions let a test
 play the other side: `hpsu_set` (the HPSU changes a value on its own, e.g. heating ->
 defrosting), `rocon_set` (the RoCon control panel writes a value) and `send_frame` (any device
-puts a frame on the bus as given, e.g. a short one).
+puts a frame on the bus as given, e.g. a short one or one with an extended id).
+The manifest action of the component (`rotex_can_manifest`) is called the same way.
 
 ```sh
 python3 -m venv .venv && . .venv/bin/activate
-pip install esphome==2026.11.0 pytest pytest-asyncio
+pip install esphome==2026.12.0 pytest pytest-asyncio
 cd test/host
 pytest
 ```

@@ -124,10 +124,19 @@ class Device:
         assert self.client is not None
         await self.client.execute_service(self._services["rocon_set"], {"key": key, "data": data})
 
-    async def send_frame(self, can_id: int, data: str) -> None:
-        """Any device puts a frame on the bus as given (any length)."""
+    async def send_frame(self, can_id: int, data: str, extended: bool = False) -> None:
+        """Any device puts a frame on the bus as given (any length, standard or extended id)."""
         assert self.client is not None
-        await self.client.execute_service(self._services["send_frame"], {"can_id": can_id, "data": data})
+        await self.client.execute_service(
+            self._services["send_frame"], {"can_id": can_id, "data": data, "extended": extended}
+        )
+
+    async def manifest(self, page: int):
+        """Calls the manifest action like a client with response support; returns the response."""
+        assert self.client is not None
+        return await self.client.execute_service(
+            self._services["rotex_can_manifest"], {"page": page}, return_response=True
+        )
 
     # ---- waits and checks ----
 

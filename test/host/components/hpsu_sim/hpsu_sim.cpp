@@ -48,15 +48,20 @@ std::string HpsuSim::to_hex(uint8_t const *data, size_t len) {
   return result;
 }
 
-void HpsuSim::enqueue(uint32_t can_id, std::vector<uint8_t> const &data) {
+void HpsuSim::enqueue(uint32_t can_id, std::vector<uint8_t> const &data, bool extended) {
   canbus::CanFrame frame{};
   frame.can_id = can_id;
+  frame.use_extended_id = extended;
   frame.can_data_length_code = static_cast<uint8_t>(data.size());
   for (size_t i = 0; i < data.size() && i < canbus::CAN_MAX_DATA_LENGTH; ++i) {
     frame.data[i] = data[i];
   }
   this->rx_queue_.push_back(frame);
-  ESP_LOGI(TAG, "tx 0x%03X: %s", static_cast<unsigned>(can_id), to_hex(data).c_str());
+  if (extended) {
+    ESP_LOGI(TAG, "tx ext 0x%08X: %s", static_cast<unsigned>(can_id), to_hex(data).c_str());
+  } else {
+    ESP_LOGI(TAG, "tx 0x%03X: %s", static_cast<unsigned>(can_id), to_hex(data).c_str());
+  }
 }
 
 bool HpsuSim::apply_set(uint8_t const *frame, char const *source) {
@@ -146,8 +151,8 @@ void HpsuSim::rocon_set(std::string const &key_hex, std::string const &data_hex)
   }
 }
 
-void HpsuSim::send_frame(uint32_t can_id, std::string const &data_hex) {
-  this->enqueue(can_id, parse_hex(data_hex));
+void HpsuSim::send_frame(uint32_t can_id, std::string const &data_hex, bool extended) {
+  this->enqueue(can_id, parse_hex(data_hex), extended);
 }
 
 }  // namespace esphome::hpsu_sim

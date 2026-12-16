@@ -36,6 +36,27 @@ async def test_short_frame_is_ignored(device):
     assert handled == []
 
 
+async def test_extended_id_frame_is_ignored(device):
+    # The HPSU uses standard (11 bit) ids: a frame with an extended (29 bit) id is not for the component,
+    # even with the id and the bytes of a valid response
+    await device.wait_state(ANTIFREEZE, "Aus")
+    start = len(device.log)
+    frame = "D2 00 FA 0A 00 00 00"  # antifreeze 0 °C: regular reads answer FF 60 / FF D8, never 00 00
+
+    def handled() -> list[str]:
+        return [line for line in device.log[start:] if f"{ANTIFREEZE}<" in line and f"data<{frame}" in line]
+
+    await device.send_frame(HPSU_RESPONSE_ID, frame, extended=True)
+    # frames are handled in order: once the RoCon frame is seen, the extended one was handled before
+    await device.rocon_set(ANTIFREEZE_KEY, "FF D8")
+    await device.wait_state(ANTIFREEZE, "-4 °C")
+    assert handled() == []
+
+    # counter-check: the same frame with a standard id is handled
+    await device.send_frame(HPSU_RESPONSE_ID, frame)
+    await device.wait_for(lambda: handled() != [], "standard id frame handled")
+
+
 async def test_value_outside_range_starting_at_zero_is_unknown(device):
     await device.wait_state(BPV, "50.0")
 
@@ -56,7 +77,7 @@ async def test_idle_loop_does_not_flood_the_log(device):
 
     window = device.log[start:]
     assert not [line for line in window if "Entity not found" in line]
-    assert not [line for line in window if "[PID" in line]
+    assert not [line for line in window if "PID|" in line]  # Utils::log("PID", ...) -> "PID|millis: ..."
 
 
 async def test_update_of_unconfigured_entity_is_skipped(device):
