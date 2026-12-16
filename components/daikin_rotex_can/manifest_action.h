@@ -8,6 +8,7 @@
 #include "esphome/components/api/user_services.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/string_ref.h"
+#include "esphome/core/version.h"
 #include <cstring>
 #include <vector>
 
@@ -19,17 +20,26 @@ namespace daikin_rotex_can {
 /// "api: actions:" entry.
 class ManifestAction : public api::UserServiceDescriptor {
 public:
+#if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 12, 0)
+    // From 2026.12 the base class holds the key and has no default constructor
+    ManifestAction(const char* name, std::vector<const char*> pages)
+    : api::UserServiceDescriptor(fnv1_hash(name))
+    , m_name(name)
+    , m_pages(std::move(pages)) {
+    }
+#else
     ManifestAction(const char* name, std::vector<const char*> pages)
     : m_name(name)
     , m_pages(std::move(pages))
     , m_key(fnv1_hash(name)) {
     }
+#endif
 
     api::ListEntitiesServicesResponse encode_list_service_response() override {
         api::ListEntitiesServicesResponse msg;
         // StringRef up to 2026.10, ProgmemStringRef from 2026.11: both are constructible from a StringRef
         msg.name = decltype(msg.name)(StringRef(m_name));
-        msg.key = m_key;
+        msg.key = key();
         msg.supports_response = api::enums::SUPPORTS_RESPONSE_ONLY;
         msg.args.init(1);
         auto& arg = msg.args.emplace_back();
@@ -38,13 +48,35 @@ public:
         return msg;
     }
 
+#if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 12, 0)
+    // From 2026.12 a single entry point. return_response is not needed: the action is declared
+    // SUPPORTS_RESPONSE_ONLY and answers whenever the client sent a call id, as before.
+    bool execute_service(const api::ExecuteServiceRequest& req, uint32_t action_call_id, bool /*return_response*/) override {
+        return respond(req, action_call_id);
+    }
+#else
     // Called by clients without response support: nothing to do without a call id
     bool execute_service(const api::ExecuteServiceRequest& req) override {
         return req.key == m_key;
     }
 
     bool execute_service(const api::ExecuteServiceRequest& req, uint32_t action_call_id) override {
-        if (req.key != m_key) {
+        return respond(req, action_call_id);
+    }
+#endif
+
+private:
+    static constexpr const char* PAGE_ARG = "page";
+
+#if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 12, 0)
+    uint32_t key() const { return get_key(); }
+#else
+    uint32_t key() const { return m_key; }
+#endif
+
+    /// Answers with the requested page; false if the request is not for this action.
+    bool respond(const api::ExecuteServiceRequest& req, uint32_t action_call_id) {
+        if (req.key != key()) {
             return false;
         }
         if (action_call_id == 0) {
@@ -69,12 +101,11 @@ public:
         return true;
     }
 
-private:
-    static constexpr const char* PAGE_ARG = "page";
-
     const char* m_name;
     std::vector<const char*> m_pages;
+#if ESPHOME_VERSION_CODE < VERSION_CODE(2026, 12, 0)
     uint32_t m_key;
+#endif
 };
 
 }  // namespace daikin_rotex_can

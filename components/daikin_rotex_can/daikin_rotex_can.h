@@ -7,6 +7,7 @@
 #include "esphome/components/daikin_rotex_can/pid.h"
 #include "esphome/components/canbus/canbus.h"
 #include "esphome/core/component.h"
+#include "esphome/core/version.h"
 #include <list>
 #include <string>
 #include <vector>
@@ -90,6 +91,9 @@ public:
 
 private:
 
+#if ESPHOME_VERSION_CODE < VERSION_CODE(2026, 12, 0)
+    // Up to ESPHome 2026.11 received frames reach the component through a CanbusTrigger with an
+    // automation; 2026.12 removed CanbusTrigger, there set_canbus() uses add_frame_callback().
     using TCanbusAutomation = esphome::Automation<std::vector<uint8_t>, uint32_t, bool>;
     using TCanbusAction = esphome::Action<std::vector<uint8_t>, uint32_t, bool>;
 
@@ -103,6 +107,7 @@ private:
     private:
         DaikinRotexCanComponent* m_pParent;
     };
+#endif
 
     void updateState(std::string const& id);
     bool on_custom_select(std::string const& id, uint16_t value);
@@ -139,9 +144,11 @@ private:
     void resolve_entity_cache();
 
     esphome::daikin_rotex_can::TEntityManager m_entity_manager;
+#if ESPHOME_VERSION_CODE < VERSION_CODE(2026, 12, 0)
     std::shared_ptr<esphome::canbus::CanbusTrigger> m_canbus_trigger;
     std::shared_ptr<TCanbusAutomation> m_canbus_automation;
     std::shared_ptr<MyAction> m_canbus_action;
+#endif
 
     PersistentValue<bool> m_optimized_defrosting;
     std::string m_betriebsmodus_before_dhw_and_defrosting;
@@ -174,11 +181,23 @@ inline void DaikinRotexCanComponent::set_canbus(esphome::canbus::Canbus* pCanbus
     m_entity_manager.setCanbus(pCanbus);
     m_pCanbus = pCanbus;
 
+#if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 12, 0)
+    // The callback gets every received frame. Pass on the same ones the former
+    // CanbusTrigger(pCanbus, 0, 0, false) did: every standard (11 bit) id, remote or not,
+    // no extended (29 bit) ids. payload_length() is min(DLC, 8) for a classic frame, as before.
+    pCanbus->add_frame_callback([this](esphome::canbus::CanFrame const& frame) {
+        if (frame.use_extended_id) {
+            return;
+        }
+        handle(frame.can_id, std::vector<uint8_t>(frame.data, frame.data + frame.payload_length()));
+    });
+#else
     m_canbus_trigger = std::make_shared<esphome::canbus::CanbusTrigger>(pCanbus, 0, 0, false); // Listen to all can messages
     m_canbus_automation = std::make_shared<TCanbusAutomation>(m_canbus_trigger.get());
     m_canbus_action = std::make_shared<MyAction>(this);
     m_canbus_automation->add_action(m_canbus_action.get());
     pCanbus->add_trigger(m_canbus_trigger.get());
+#endif
 }
 
 inline void DaikinRotexCanComponent::set_project_git_hash(text_sensor::TextSensor* pSensor, std::string const& hash) {
